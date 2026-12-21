@@ -134,6 +134,10 @@ ENV TESTS_COVERAGE="false" \
     TESTS_COVERAGE_SOURCE="/volumes/addons" \
     TESTS_COVERAGE_OMIT="*/tests/*,*/__manifest__.py"
 
+# Turn off the health check from the image underneath.
+# It makes requests to Odoo while the tests are running, which can break them
+HEALTHCHECK NONE
+
 # Switch back to the non-root user
 USER ubuntu
 
