@@ -1,0 +1,97 @@
+#!/bin/bash
+set -euo pipefail
+
+####
+# Test command
+####
+# This runs Odoo's unit tests and tours, and writes everything that happened to a folder:
+#
+#   $TESTS_OUTPUT/odoo.log                  The full log of the run
+#   $TESTS_OUTPUT/results.json              Every test, with its outcome, how long it took and its videos
+#   $TESTS_OUTPUT/junit.xml                 The same results in the format CI systems read
+#   $TESTS_OUTPUT/<database>/screenshots    What the page looked like when a tour failed
+#   $TESTS_OUTPUT/<database>/screencasts    A video of each tour
+#   $TESTS_OUTPUT/coverage.xml              Code coverage in the Cobertura format, if TESTS_COVERAGE is true
+#   $TESTS_OUTPUT/coverage                  Code coverage as HTML you can browse, if TESTS_COVERAGE is true
+#
+# The exit code is 0 if every test passed.
+# Any arguments you pass are handed to odoo-bin.
+
+####
+# Testing options
+####
+export TESTS_OUTPUT="${TESTS_OUTPUT:-/volumes/tests}"
+export TESTS_DATABASE="${TESTS_DATABASE:-${ODOO_DB_NAME:-testing}}"
+export TESTS_INSTALL="${TESTS_INSTALL:-}"
+export TESTS_UPDATE="${TESTS_UPDATE:-}"
+export TESTS_TAGS="${TESTS_TAGS:-}"
+export TESTS_RECORD="${TESTS_RECORD:-all}"
+export TESTS_COVERAGE="${TESTS_COVERAGE:-false}"
+export TESTS_COVERAGE_SOURCE="${TESTS_COVERAGE_SOURCE:-/volumes/addons}"
+export TESTS_COVERAGE_OMIT="${TESTS_COVERAGE_OMIT:-*/tests/*,*/__manifest__.py}"
+export TESTS_HTTP_PORT="${TESTS_HTTP_PORT:-${ODOO_HTTP_PORT:-8069}}"
+export TESTS_LOG_LEVEL="${TESTS_LOG_LEVEL:-${ODOO_LOG_LEVEL:-info}}"
+export TESTS_RUNNER="${TESTS_RUNNER:-/opt/odoo-testing/run.py}"
+
+# Make sure we know what to record before we start
+case "$TESTS_RECORD" in
+  all | failed | none)
+    ;;
+  *)
+    echo "[odoo-testing] TESTS_RECORD is '$TESTS_RECORD', expected all, failed or none"
+    exit 2
+    ;;
+esac
+
+# There is no point running the tests if we can not keep the output
+mkdir -p "$TESTS_OUTPUT" 2>/dev/null || true
+
+if [[ ! -w "$TESTS_OUTPUT" ]]; then
+  echo "[odoo-testing] $TESTS_OUTPUT is not writable by $(id -un) ($(id -u))"
+  exit 2
+fi
+
+# Wait for the postgres database to start
+wait-for-psql.py
+
+# By default, run on a single process with no crons, so the tests have Odoo to themselves
+args=(
+  --database "$TESTS_DATABASE"
+  --test-enable
+  --stop-after-init
+  --workers=0
+  --max-cron-threads=0
+  --http-port "$TESTS_HTTP_PORT"
+  --log-level "$TESTS_LOG_LEVEL"
+  --screenshots "$TESTS_OUTPUT"
+)
+
+[[ -n "$TESTS_INSTALL" ]] && args+=( --init "$TESTS_INSTALL" )
+[[ -n "$TESTS_UPDATE" ]]  && args+=( --update "$TESTS_UPDATE" )
+[[ -n "$TESTS_TAGS" ]]    && args+=( --test-tags "$TESTS_TAGS" )
+
+# Odoo only records the browser when it has somewhere to put the videos
+[[ "$TESTS_RECORD" != "none" ]] && args+=( --screencasts "$TESTS_OUTPUT" )
+
+echo "[odoo-testing] database: $TESTS_DATABASE"
+echo "[odoo-testing] tags: ${TESTS_TAGS:-all}"
+echo "[odoo-testing] record: $TESTS_RECORD"
+echo "[odoo-testing] coverage: $TESTS_COVERAGE"
+echo "[odoo-testing] output: $TESTS_OUTPUT"
+
+# Run the tests, and write the log to the console and to the output folder
+TESTS_EXIT_CODE=0
+
+python "$TESTS_RUNNER" "${args[@]}" "$@" 2>&1 \
+  | tee "$TESTS_OUTPUT/odoo.log" \
+  || TESTS_EXIT_CODE=$?
+
+# Print our result and return the test status if
+# the status code does not equal 0
+if [[ $TESTS_EXIT_CODE -ne 0 ]]; then
+  echo "[odoo-testing] Tests failed (exit code $TESTS_EXIT_CODE)"
+  exit $TESTS_EXIT_CODE
+fi
+
+# Everything passed!
+echo "[odoo-testing] All tests passed successfully."

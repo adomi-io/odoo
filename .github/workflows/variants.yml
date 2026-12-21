@@ -1,0 +1,198 @@
+# Build the development and testing images for an image built from this one
+# Call this from the workflow of your downstream image, after your image is pushed:
+#
+# jobs:
+#   variants:
+#     uses: adomi-io/odoo/.github/workflows/variants.yml@18.0
+#     permissions:
+#       contents: read
+#       packages: write
+#     with:
+#       image: ghcr.io/your-org/your-image
+#       source_tag: latest
+#       tags: latest,2026-01-31
+#
+# This publishes ghcr.io/your-org/your-image-dev and ghcr.io/your-org/your-image-testing
+name: Development and testing images
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: 'The image to build on, without a tag (e.g., ghcr.io/your-org/your-image)'
+        type: string
+        required: true
+      source_tag:
+        description: 'The tag or digest of the image to build on (e.g., latest or sha256:...)'
+        type: string
+        required: true
+      tags:
+        description: 'Comma-separated tags to publish the development and testing images under'
+        type: string
+        required: true
+      odoo_version:
+        description: 'The branch of adomi-io/odoo to take the Dockerfiles from'
+        type: string
+        required: false
+        default: '18.0'
+      target_platforms:
+        description: 'Target platforms for buildx (e.g., linux/amd64,linux/arm64)'
+        type: string
+        required: false
+        default: 'linux/amd64,linux/arm64'
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+
+    outputs:
+      platforms: ${{ steps.matrix.outputs.platforms }}
+      source: ${{ steps.matrix.outputs.source }}
+
+    steps:
+      # A digest uses @, a tag uses :
+      - name: Choose the platforms and the source image
+        id: matrix
+        env:
+          INPUT_IMAGE: ${{ inputs.image }}
+          INPUT_SOURCE_TAG: ${{ inputs.source_tag }}
+          INPUT_PLATFORMS: ${{ inputs.target_platforms }}
+        run: |
+          case "$INPUT_SOURCE_TAG" in
+            sha256:*)
+              source="${INPUT_IMAGE}@${INPUT_SOURCE_TAG}"
+              ;;
+            *)
+              source="${INPUT_IMAGE}:${INPUT_SOURCE_TAG}"
+              ;;
+          esac
+
+          to_json() {
+            jq -cR 'split(",") | map(gsub("\\s"; "")) | map(select(. != ""))' <<< "$1"
+          }
+
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "platforms=$(to_json "$INPUT_PLATFORMS")" >> "$GITHUB_OUTPUT"
+
+  # Run on native hardware
+  build:
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+
+    needs: prepare
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.prepare.outputs.platforms) }}
+        variant:
+          - dev
+          - testing
+
+    permissions:
+      contents: read
+      packages: write
+
+    env:
+      PLATFORM_PAIR: ${{ matrix.platform == 'linux/arm64' && 'linux-arm64' || 'linux-amd64' }}
+
+    steps:
+      # The Dockerfiles come from adomi-io/odoo
+      - name: Checkout adomi-io/odoo
+        uses: actions/checkout@v7
+        with:
+          repository: adomi-io/odoo
+          ref: ${{ inputs.odoo_version }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log into registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ./src/${{ matrix.variant }}
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            ODOO_IMAGE=${{ needs.prepare.outputs.source }}
+          tags: ${{ inputs.image }}-${{ matrix.variant }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.variant }}-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Joins the digests of each platform into one manifest under the tags
+  publish:
+    runs-on: ubuntu-latest
+
+    needs: build
+
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - dev
+          - testing
+
+    permissions:
+      contents: read
+      packages: write
+
+    env:
+      IMAGE: ${{ inputs.image }}-${{ matrix.variant }}
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-${{ matrix.variant }}-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log into registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push the manifest list
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          INPUT_TAGS: ${{ inputs.tags }}
+        run: |
+          tags=()
+          while IFS= read -r tag; do
+            tags+=(-t "${IMAGE}:${tag}")
+          done < <(jq -rR 'split(",") | map(gsub("\\s"; "")) | map(select(. != "")) | .[]' <<< "$INPUT_TAGS")
+
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"

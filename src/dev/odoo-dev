@@ -1,0 +1,57 @@
+#!/bin/bash
+set -euo pipefail
+
+####
+# Development launcher
+####
+# This sits in front of odoo-bin in the development image.
+#
+# By default it starts Odoo exactly like the regular image does.
+# If DEV_DEBUGGER is true, it starts Odoo under debugpy so your IDE can attach to it.
+
+####
+# Debugger options
+####
+export DEV_DEBUGGER="${DEV_DEBUGGER:-false}"
+export DEV_DEBUGGER_HOST="${DEV_DEBUGGER_HOST:-0.0.0.0}"
+export DEV_DEBUGGER_PORT="${DEV_DEBUGGER_PORT:-5678}"
+export DEV_DEBUGGER_WAIT="${DEV_DEBUGGER_WAIT:-false}"
+
+# The real odoo-bin from the Odoo source
+export DEV_ODOO_BIN="${DEV_ODOO_BIN:-/odoo/odoo-bin}"
+
+# Odoo starts a new process when it reloads, and the debugger does not follow it.
+# Turn reload off and let the IDE restart Odoo instead
+if [[ "$DEV_DEBUGGER" == "true" ]]; then
+  dev_features="${ODOO_DEV:-}"
+  dev_features="${dev_features//all/qweb,xml}"
+  dev_features="$(tr ',' '\n' <<< "$dev_features" | grep -v -x -e reload -e '' | paste -s -d ',' || true)"
+
+  export ODOO_DEV="$dev_features"
+fi
+
+# Odoo 18 does not read ODOO_DEV from the environment, so pass it along as --dev.
+# This only applies to the server and the shell, other commands do not take the option
+if [[ -n "${ODOO_DEV:-}" && "$*" != *--dev* ]]; then
+  case "${1:-}" in
+    "" | -* | shell)
+      set -- "$@" "--dev=${ODOO_DEV}"
+      ;;
+  esac
+fi
+
+# Nothing else to do if the debugger is off, just start Odoo
+if [[ "$DEV_DEBUGGER" != "true" ]]; then
+  exec "$DEV_ODOO_BIN" "$@"
+fi
+
+debugger_args=( --listen "${DEV_DEBUGGER_HOST}:${DEV_DEBUGGER_PORT}" )
+
+# Optionally hold Odoo until the IDE attaches, so you can debug the startup
+if [[ "$DEV_DEBUGGER_WAIT" == "true" ]]; then
+  debugger_args+=( --wait-for-client )
+fi
+
+echo "Starting Odoo under debugpy on ${DEV_DEBUGGER_HOST}:${DEV_DEBUGGER_PORT}"
+
+exec python -m debugpy "${debugger_args[@]}" "$DEV_ODOO_BIN" "$@"
