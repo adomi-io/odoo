@@ -58,6 +58,8 @@ and scaling your instances effortlessly.
 - 🧱 [**Multi-Stage Dockerfile**](./src/Dockerfile): A transparent, well-documented build process powered by a multi-stage Dockerfile.
 - 🤖 [**Automated CI/CD Pipeline**](./.github/workflows/docker-publish.yml): Fully automated builds via GitHub Actions keep your image consistent and up-to-date.
 - 🧪 [**Robust Unit Testing**](./tests/unit-tests.sh): Open, reliable test coverage ensures your Odoo deployments stay stable.
+- 🧑‍💻 [**Development Image**](#development-image): Live reload and a debugger you can attach your IDE to, built on top of the same image you deploy.
+- 🎬 [**Testing Image**](#testing-image): Run your unit tests and tours in a container, and get the results and a video of each tour.
 - 🔄 [**Upstream Sync**](https://github.com/odoo/odoo): Rebuilt every day the official Odoo GitHub repository changes, after the Odoo unit tests pass, so you're always running a tested current version.
 
 # Getting started
@@ -192,6 +194,183 @@ docker compose exec odoo /bin/bash
 ```
 
 This command drops you right into the image's shell for quick debugging or tweaks.
+
+# Development image
+
+The development image is this image with some helpful tools for writing code.
+It can reload Odoo when you change a Python file, read your views and templates straight from disk,
+and let you attach your IDE's debugger to your Odoo instance.
+
+```bash
+docker pull ghcr.io/adomi-io/odoo-dev:20.0
+```
+
+Swap the image in your `docker-compose.yml`, and mount your addons like you normally would:
+
+```yaml
+services:
+  odoo:
+    image: ghcr.io/adomi-io/odoo-dev:20.0
+    ports:
+      - "8069:8069"
+      # The debugger
+      - "5678:5678"
+    environment:
+      ODOO_DB_HOST: odoo_db
+      ODOO_DB_USER: odoo
+      ODOO_DB_PASSWORD: odoo
+      # Start Odoo under the debugger
+      DEV_DEBUGGER: "true"
+    volumes:
+      - ./addons:/volumes/addons
+```
+
+> [!WARNING]
+> The development image is not made to run in production. It runs Odoo on a single process, and the debugger
+> lets anyone who can reach its port run code in your container.
+
+## What is different
+
+The development image sets these defaults for you. You can override any of them at run-time.
+
+| Variable               | Default          | What it does                                                               |
+|------------------------|------------------|----------------------------------------------------------------------------|
+| `ODOO_DEV`             | `all`            | Reloads Odoo on Python changes, and reads views and templates from disk    |
+| `ODOO_WORKERS`         | `0`              | Runs Odoo on a single process, which reload and breakpoints need           |
+| `ODOO_LIMIT_TIME_CPU`  | `3600`           | Lets a request sit on a breakpoint without being killed                    |
+| `ODOO_LIMIT_TIME_REAL` | `3600`           | Lets a request sit on a breakpoint without being killed                    |
+| `PYTHONBREAKPOINT`     | `ipdb.set_trace` | `breakpoint()` opens `ipdb`                                                |
+
+It also installs `debugpy`, `ipython`, `ipdb`, `less`, `nano` and `ps`.
+
+## Attach a debugger
+
+Set `DEV_DEBUGGER` to `true` and Odoo starts under [debugpy](https://github.com/microsoft/debugpy).
+Point your IDE at port `5678` to attach to it.
+
+| Variable            | Default   | What it does                                                         |
+|---------------------|-----------|----------------------------------------------------------------------|
+| `DEV_DEBUGGER`      | `false`   | Set to `true` to start Odoo under debugpy                            |
+| `DEV_DEBUGGER_HOST` | `0.0.0.0` | The address the debugger listens on                                  |
+| `DEV_DEBUGGER_PORT` | `5678`    | The port the debugger listens on                                     |
+| `DEV_DEBUGGER_WAIT` | `false`   | Set to `true` to hold Odoo until your IDE attaches                   |
+
+> [!NOTE]
+> Live reload is turned off while the debugger is on. When Odoo reloads, it starts a new process,
+> and that process is not attached to your IDE. Restart Odoo from your IDE instead.
+
+## Build a development image of your own image
+
+The development image is built on top of a finished image, so it works with your downstream image too.
+Pass your image as the `ODOO_IMAGE` build arg:
+
+```bash
+docker build \
+  --build-arg ODOO_IMAGE=ghcr.io/your-org/your-image:latest \
+  -t your-image-dev \
+  src/dev
+```
+
+# Testing image
+
+The testing image is this image with a browser. It runs your unit tests and your tours,
+writes everything that happened to a folder, and exits with the result.
+
+```bash
+docker pull ghcr.io/adomi-io/odoo-testing:20.0
+```
+
+Mount a folder at `/volumes/tests` to keep the output, and tell it what to test:
+
+```bash
+docker run --rm \
+  -e ODOO_DB_HOST=your-postgres-host \
+  -e ODOO_DB_USER=your-postgres-user \
+  -e ODOO_DB_PASSWORD=your-postgres-password \
+  -e TESTS_INSTALL=my_addon \
+  -e TESTS_TAGS=/my_addon \
+  -v $(pwd)/addons:/volumes/addons \
+  -v $(pwd)/test-results:/volumes/tests \
+  ghcr.io/adomi-io/odoo-testing:20.0
+```
+
+The container exits with `0` if every test passed.
+
+> [!TIP]
+> The folder you mount has to be writable by the `ubuntu` user in the container, which is user `1000`.
+
+## What you get
+
+| Path                                         | What                                                              |
+|----------------------------------------------|-------------------------------------------------------------------|
+| `/volumes/tests/odoo.log`                    | The full log of the run                                           |
+| `/volumes/tests/results.json`                | Every test, with its outcome, how long it took, and its videos    |
+| `/volumes/tests/junit.xml`                   | The same results in the format CI systems read                    |
+| `/volumes/tests/<database>/screenshots`      | What the page looked like when a tour failed                      |
+| `/volumes/tests/<database>/screencasts`      | A video of each tour, named after its test                        |
+| `/volumes/tests/coverage.xml`                | Code coverage in the Cobertura format, if you turn it on          |
+| `/volumes/tests/coverage`                    | Code coverage as HTML you can browse, if you turn it on           |
+
+Odoo only keeps the video of a tour when the tour fails. The testing image keeps the video of every tour,
+which can be helpful if you want to watch what your tours are doing, or share them.
+
+## Testing options
+
+| Variable            | Default          | What it does                                                                      |
+|---------------------|------------------|-----------------------------------------------------------------------------------|
+| `TESTS_OUTPUT`      | `/volumes/tests` | Where the log, the results, the screenshots and the videos go                     |
+| `TESTS_DATABASE`    | `testing`        | The database the tests run on. It is created if it does not exist                 |
+| `TESTS_INSTALL`     |                  | Comma-separated modules to install before testing                                 |
+| `TESTS_UPDATE`      |                  | Comma-separated modules to update before testing                                  |
+| `TESTS_TAGS`        |                  | The tests to run, in Odoo's `--test-tags` format. Leave it empty to run everything |
+| `TESTS_RECORD`      | `all`            | `all` records every tour, `failed` keeps the failed ones, `none` turns it off     |
+| `TESTS_VIDEO_CODEC` | `h264`           | `h264` plays in a browser, `source` keeps Odoo's lossless H.265                   |
+
+Anything you pass after the image name is handed to `odoo-bin`.
+
+## Code coverage
+
+Set `TESTS_COVERAGE` to `true` to measure which lines of your code the tests ran.
+The percent covered is also added to `results.json`.
+
+| Variable                | Default                       | What it does                                         |
+|-------------------------|-------------------------------|------------------------------------------------------|
+| `TESTS_COVERAGE`        | `false`                       | Set to `true` to measure code coverage               |
+| `TESTS_COVERAGE_SOURCE` | `/volumes/addons`             | Comma-separated folders to measure                   |
+| `TESTS_COVERAGE_OMIT`   | `*/tests/*,*/__manifest__.py` | Comma-separated file patterns to leave out           |
+
+> [!NOTE]
+> Measuring coverage slows the tests down, so it is off by default.
+
+To test a database you already have, set `TESTS_DATABASE` to its name and leave `TESTS_INSTALL` empty.
+Odoo runs the tests of the modules that are installed, and every test is rolled back when it is done.
+
+## Build a testing image of your own image
+
+Just like the development image, pass your image as the `ODOO_IMAGE` build arg:
+
+```bash
+docker build \
+  --build-arg ODOO_IMAGE=ghcr.io/your-org/your-image:latest \
+  -t your-image-testing \
+  src/testing
+```
+
+If you publish your image with GitHub Actions, the [variants workflow](./.github/workflows/variants.yml)
+builds and publishes both images for you. Call it after your image is pushed:
+
+```yaml
+jobs:
+  variants:
+    uses: adomi-io/odoo/.github/workflows/variants.yml@20.0
+    permissions:
+      contents: read
+      packages: write
+    with:
+      image: ghcr.io/your-org/your-image
+      source_tag: latest
+      tags: latest
+```
 
 # Extending This Image
 
@@ -729,6 +908,17 @@ Finally, run the unit test script:
 ```sh
 ./tests/unit-tests.sh
 ```
+
+### Development and testing image tests
+
+The script located in [./tests/variant-tests.sh](./tests/variant-tests.sh) builds the development and testing images,
+runs a tour in the testing image, and starts Odoo under the debugger in the development image.
+
+```sh
+./variant-tests.sh
+```
+
+By default it builds on `ghcr.io/adomi-io/odoo:20.0`. Set `TESTS_ODOO_IMAGE` to build on your own image.
 
 # License
 

@@ -120,6 +120,15 @@ jobs:
           TESTS_SKIP_BUILD: true
         run: ./unit-tests.sh
 
+      # The default builder can see the image we just built
+      - name: Run development and testing image tests
+        if: ${{ env.SKIP_UNIT_TESTS != 'true' }}
+        working-directory: tests
+        env:
+          TESTS_ODOO_IMAGE: ${{ env.TEST_IMAGE_TAG }}
+          BUILDX_BUILDER: default
+        run: ./variant-tests.sh
+
       - name: Log into registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -137,4 +146,51 @@ jobs:
           platforms: ${{ env.TARGET_PLATFORMS }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          push: true
+
+      - name: Extract Docker metadata for the development image
+        if: github.event_name != 'pull_request'
+        id: meta-dev
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-dev
+          tags: |
+            type=raw,value=${{ env.IMAGE_TAG != '' && env.IMAGE_TAG || env.ODOO_VERSION }},enable=true
+            type=raw,value=${{ env.ODOO_VERSION }}-{{date 'YYYY-MM-DD'}},enable=${{ env.IMAGE_TAG == '' }}
+            type=raw,value=${{ env.ODOO_VERSION }}-${{ steps.odoo.outputs.sha }},enable=${{ env.IMAGE_TAG == '' }}
+
+      - name: Extract Docker metadata for the testing image
+        if: github.event_name != 'pull_request'
+        id: meta-testing
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-testing
+          tags: |
+            type=raw,value=${{ env.IMAGE_TAG != '' && env.IMAGE_TAG || env.ODOO_VERSION }},enable=true
+            type=raw,value=${{ env.ODOO_VERSION }}-{{date 'YYYY-MM-DD'}},enable=${{ env.IMAGE_TAG == '' }}
+            type=raw,value=${{ env.ODOO_VERSION }}-${{ steps.odoo.outputs.sha }},enable=${{ env.IMAGE_TAG == '' }}
+
+      # The development and testing images build on the image we just pushed
+      - name: Build and push multi-arch development image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v5
+        with:
+          context: ./src/dev
+          platforms: ${{ env.TARGET_PLATFORMS }}
+          build-args: |
+            ODOO_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}
+          tags: ${{ steps.meta-dev.outputs.tags }}
+          labels: ${{ steps.meta-dev.outputs.labels }}
+          push: true
+
+      - name: Build and push multi-arch testing image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v5
+        with:
+          context: ./src/testing
+          platforms: ${{ env.TARGET_PLATFORMS }}
+          build-args: |
+            ODOO_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build-and-push.outputs.digest }}
+          tags: ${{ steps.meta-testing.outputs.tags }}
+          labels: ${{ steps.meta-testing.outputs.labels }}
           push: true
