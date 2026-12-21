@@ -64,8 +64,11 @@ CONFIG_FILE="${1:-$(pwd)/../src/odoo.conf}"
 # By default, we should ignore the /volumes/addons folder since at build time
 # we wont have anything there, and the upgrade command will fail because
 # this is not a valid addon directory as an empty folder
+#
+# We also turn off the health check, since it makes requests to Odoo while the tests are running
 docker run \
   --name "${TESTS_ODOO_CONTAINER_NAME}" \
+  --no-healthcheck \
   --link "${TESTS_POSTGRES_CONTAINER_NAME}:${TESTS_POSTGRES_CONTAINER_NAME}" \
   -v "${CONFIG_FILE}":/volumes/config/odoo.conf \
   -e ODOO_DB_HOST="${TESTS_DB_HOST}" \
