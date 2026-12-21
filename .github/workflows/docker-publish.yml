@@ -176,6 +176,15 @@ jobs:
           TESTS_SKIP_BUILD: true
         run: ./unit-tests.sh
 
+      # Runs on amd64 only, the default builder can see the image we just built
+      - name: Run development and testing image tests
+        if: ${{ matrix.platform == 'linux/amd64' && env.SKIP_UNIT_TESTS != 'true' }}
+        working-directory: tests
+        env:
+          TESTS_ODOO_IMAGE: ${{ env.TEST_IMAGE_TAG }}
+          BUILDX_BUILDER: default
+        run: ./variant-tests.sh
+
       - name: Build and push by digest
         if: github.event_name != 'pull_request'
         id: build
@@ -189,13 +198,48 @@ jobs:
           cache-from: type=registry,ref=${{ env.CACHE_REF }}
           cache-to: type=registry,ref=${{ env.CACHE_REF }},mode=max
 
-      - name: Export digest
+      # The development and testing images build on the image we just pushed
+      - name: Build and push the development image by digest
+        if: github.event_name != 'pull_request'
+        id: build-dev
+        uses: docker/build-push-action@v7
+        with:
+          context: ./src/dev
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            ODOO_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-dev
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.CACHE_REF }}-dev
+          cache-to: type=registry,ref=${{ env.CACHE_REF }}-dev,mode=max
+
+      - name: Build and push the testing image by digest
+        if: github.event_name != 'pull_request'
+        id: build-testing
+        uses: docker/build-push-action@v7
+        with:
+          context: ./src/testing
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            ODOO_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-testing
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.CACHE_REF }}-testing
+          cache-to: type=registry,ref=${{ env.CACHE_REF }}-testing,mode=max
+
+      - name: Export digests
         if: github.event_name != 'pull_request'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          DEV_DIGEST: ${{ steps.build-dev.outputs.digest }}
+          TESTING_DIGEST: ${{ steps.build-testing.outputs.digest }}
         run: |
-          mkdir -p "${RUNNER_TEMP}/digests"
+          mkdir -p "${RUNNER_TEMP}/digests" "${RUNNER_TEMP}/digests-dev" "${RUNNER_TEMP}/digests-testing"
           touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+          touch "${RUNNER_TEMP}/digests-dev/${DEV_DIGEST#sha256:}"
+          touch "${RUNNER_TEMP}/digests-testing/${TESTING_DIGEST#sha256:}"
 
       - name: Upload digest
         if: github.event_name != 'pull_request'
@@ -203,6 +247,24 @@ jobs:
         with:
           name: digests-${{ matrix.odoo_version }}-${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload development digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-dev-${{ matrix.odoo_version }}-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests-dev/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload testing digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-testing-${{ matrix.odoo_version }}-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests-testing/*
           if-no-files-found: error
           retention-days: 1
 
@@ -220,9 +282,14 @@ jobs:
       fail-fast: false
       matrix:
         odoo_version: ${{ fromJSON(needs.prepare.outputs.versions) }}
+        # odoo, odoo-dev and odoo-testing
+        variant:
+          - ''
+          - '-dev'
+          - '-testing'
 
     concurrency:
-      group: docker-publish-${{ matrix.odoo_version }}-release
+      group: docker-publish-${{ matrix.odoo_version }}${{ matrix.variant }}-release
       cancel-in-progress: true
 
     permissions:
@@ -232,6 +299,7 @@ jobs:
     env:
       ODOO_VERSION: ${{ matrix.odoo_version }}
       IMAGE_TAG: ${{ inputs.image_tag || '' }}
+      IMAGE_NAME: ${{ github.repository }}${{ matrix.variant }}
 
     steps:
       - name: Checkout repository
@@ -247,7 +315,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digests-${{ matrix.odoo_version }}-*
+          pattern: digests${{ matrix.variant }}-${{ matrix.odoo_version }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
